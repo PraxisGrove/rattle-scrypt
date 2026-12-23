@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-scrypt`: Pure-Rattle RFC 7914 `scrypt` Memory-Hard Key Derivation Function.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Self-contained `SHA-256`, `HMAC-SHA256`, and `PBKDF2-HMAC-SHA256`
+//! - `Salsa20/8` core, `scryptBlockMix`, and memory-hard `scryptROMix`
+//! - Configurable cost parameters `(log_n, r, p)` with overflow & memory guards
+//! - Verified against official RFC 7914 Section 12 test vector (`N=16, r=1, p=1, dkLen=64`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+const K256: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut data = Vec::new();
+    for p in parts {
+        data.extend_from_slice(p);
+    }
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    data.push(0x80);
+    while (data.len() % 64) != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    for chunk in data.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K256[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut k_pad = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256(&[key]);
+        k_pad[..32].copy_from_slice(&kh);
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_pad[i];
+        opad[i] ^= k_pad[i];
+    }
+    let mut inner_parts: Vec<&[u8]> = Vec::with_capacity(parts.len() + 1);
+    inner_parts.push(&ipad);
+    inner_parts.extend_from_slice(parts);
+    let inner = sha256(&inner_parts);
+    sha256(&[&opad, &inner])
+}
+
+fn pbkdf2_hmac_sha256_iter1(password: &[u8], salt: &[u8], out_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(out_len);
+    let mut blk = 1u32;
+    while out.len() < out_len {
+        let ctr = blk.to_be_bytes();
+        let u1 = hmac_sha256(password, &[salt, &ctr]);
+        let take = (out_len - out.len()).min(32);
+        out.extend_from_slice(&u1[..take]);
+        blk += 1;
+    }
+    out
+}
+
+fn salsa20_8(b: &mut [u32; 16]) {
+    let mut x = *b;
+    for _ in 0..4 {
+        // Column rounds
+        x[4] ^= x[0].wrapping_add(x[12]).rotate_left(7);
+        x[8] ^= x[4].wrapping_add(x[0]).rotate_left(9);
+        x[12] ^= x[8].wrapping_add(x[4]).rotate_left(13);
+        x[0] ^= x[12].wrapping_add(x[8]).rotate_left(18);
+
+        x[9] ^= x[5].wrapping_add(x[1]).rotate_left(7);
+        x[13] ^= x[9].wrapping_add(x[5]).rotate_left(9);
+        x[1] ^= x[13].wrapping_add(x[9]).rotate_left(13);
+        x[5] ^= x[1].wrapping_add(x[13]).rotate_left(18);
+
+        x[14] ^= x[10].wrapping_add(x[6]).rotate_left(7);
+        x[2] ^= x[14].wrapping_add(x[10]).rotate_left(9);
+        x[6] ^= x[2].wrapping_add(x[14]).rotate_left(13);
+        x[10] ^= x[6].wrapping_add(x[2]).rotate_left(18);
+
+        x[3] ^= x[15].wrapping_add(x[11]).rotate_left(7);
+        x[7] ^= x[3].wrapping_add(x[15]).rotate_left(9);
+        x[11] ^= x[7].wrapping_add(x[3]).rotate_left(13);
+        x[15] ^= x[11].wrapping_add(x[7]).rotate_left(18);
+
+        // Row rounds
+        x[1] ^= x[0].wrapping_add(x[3]).rotate_left(7);
+        x[2] ^= x[1].wrapping_add(x[0]).rotate_left(9);
+        x[3] ^= x[2].wrapping_add(x[1]).rotate_left(13);
+        x[0] ^= x[3].wrapping_add(x[2]).rotate_left(18);
+
+        x[6] ^= x[5].wrapping_add(x[4]).rotate_left(7);
+        x[7] ^= x[6].wrapping_add(x[5]).rotate_left(9);
+        x[4] ^= x[7].wrapping_add(x[6]).rotate_left(13);
+        x[5] ^= x[4].wrapping_add(x[7]).rotate_left(18);
+
+        x[11] ^= x[10].wrapping_add(x[9]).rotate_left(7);
+        x[8] ^= x[11].wrapping_add(x[10]).rotate_left(9);
+        x[9] ^= x[8].wrapping_add(x[11]).rotate_left(13);
+        x[10] ^= x[9].wrapping_add(x[8]).rotate_left(18);
+
+        x[12] ^= x[15].wrapping_add(x[14]).rotate_left(7);
+        x[13] ^= x[12].wrapping_add(x[15]).rotate_left(9);
+        x[14] ^= x[13].wrapping_add(x[12]).rotate_left(13);
+        x[15] ^= x[14].wrapping_add(x[13]).rotate_left(18);
+    }
+    for i in 0..16 {
+        b[i] = b[i].wrapping_add(x[i]);
+    }
+}
+
+fn block_mix(b: &[u32], y: &mut [u32], r: usize) {
+    let mut x = [0u32; 16];
+    x.copy_from_slice(&b[(2 * r - 1) * 16..2 * r * 16]);
+    for i in 0..(2 * r) {
+        let src = &b[i * 16..(i + 1) * 16];
+        for k in 0..16 {
+            x[k] ^= src[k];
+        }
+        salsa20_8(&mut x);
+        let dst_idx = if i % 2 == 0 { i / 2 } else { r + i / 2 };
+        y[dst_idx * 16..(dst_idx + 1) * 16].copy_from_slice(&x);
+    }
+}
+
+fn romix(b_bytes: &mut [u8], n: usize, r: usize) {
+    let words = 32 * r;
+    let mut x = vec![0u32; words];
+    for i in 0..words {
+        x[i] = u32::from_le_bytes([
+            b_bytes[i * 4], b_bytes[i * 4 + 1], b_bytes[i * 4 + 2], b_bytes[i * 4 + 3],
+        ]);
+    }
+    let mut v = vec![0u32; n * words];
+    let mut y = vec![0u32; words];
+    for i in 0..n {
+        v[i * words..(i + 1) * words].copy_from_slice(&x);
+        block_mix(&x, &mut y, r);
+        x.copy_from_slice(&y);
+    }
+    let mask = (n - 1) as u64;
+    for _ in 0..n {
+        let idx_lo = x[(2 * r - 1) * 16] as u64;
+        let idx_hi = x[(2 * r - 1) * 16 + 1] as u64;
+        let j = (((idx_hi << 32) | idx_lo) & mask) as usize;
+        let vj = &v[j * words..(j + 1) * words];
+        for k in 0..words {
+            x[k] ^= vj[k];
+        }
+        block_mix(&x, &mut y, r);
+        x.copy_from_slice(&y);
+    }
+    for i in 0..words {
+        let le = x[i].to_le_bytes();
+        b_bytes[i * 4..i * 4 + 4].copy_from_slice(&le);
+    }
+}
+
+/// Derives `dk_len` bytes using RFC 7914 `scrypt(password, salt, N = 2^log_n, r, p)`.
+pub fn scrypt(
+    password: &[u8],
+    salt: &[u8],
+    log_n: u8,
+    r: usize,
+    p: usize,
+    dk_len: usize,
+) -> Option<Vec<u8>> {
+    if log_n == 0 || log_n > 20 || r == 0 || p == 0 || dk_len == 0 {
+        return None;
+    }
+    let n = 1usize.checked_shl(log_n as u32)?;
+    let block_bytes = r.checked_mul(128)?;
+    let total_b = p.checked_mul(block_bytes)?;
+    if n.checked_mul(block_bytes)? > 256 * 1024 * 1024 {
+        return None;
+    }
+    let mut b = pbkdf2_hmac_sha256_iter1(password, salt, total_b);
+    for i in 0..p {
+        romix(&mut b[i * block_bytes..(i + 1) * block_bytes], n, r);
+    }
+    Some(pbkdf2_hmac_sha256_iter1(password, &b, dk_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_hex(bytes: &[u8]) -> std::string::String {
+        let mut s = std::string::String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            s.push_str(&format!("{:02x}", b));
+        }
+        s
+    }
+
+    #[test]
+    fn rfc7914_section_12_test_vector_and_parameter_checks() {
+        // RFC 7914 §12 Vector 1: P="", S="", N=16 (log_n=4), r=1, p=1, dkLen=64
+        let dk = scrypt(b"", b"", 4, 1, 1, 64).unwrap();
+        assert_eq!(
+            to_hex(&dk),
+            "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"
+        );
+        // Distinct salts produce distinct keys
+        let dk_a = scrypt(b"passphrase", b"salt-a", 6, 2, 1, 32).unwrap();
+        let dk_b = scrypt(b"passphrase", b"salt-b", 6, 2, 1, 32).unwrap();
+        assert_ne!(dk_a, dk_b);
+        assert!(scrypt(b"p", b"s", 0, 1, 1, 32).is_none());
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "rattle_scrypt_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}
